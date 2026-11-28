@@ -991,8 +991,11 @@ class Brain:
                    or "brain")
 
     def in_scope(self, s, scope: str) -> str | None:
-        """Why session `s` is ours to time out, or None."""
+        """Why session `s` is ours to time out, or None. Tmux sessions named
+        in [claude_sessions] keep are never timed out."""
         from . import tools
+        if s.tmux and s.tmux in self.cfg.get("claude_sessions", {}).get("keep", ()):
+            return None
         if s.tmux and s.tmux.startswith(tools.own_prefix(self.cfg)):
             return "spawned"
         if scope == "brain":

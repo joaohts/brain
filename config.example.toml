@@ -75,6 +75,7 @@ idle_minutes = 480                  # a worker inactive this long (no pane outpu
 reap_scope = "brain"                # whose idle Claude sessions are ended: "brain" (ours),
                                     # "managed" (any claude-sessions.sh one), "all" (every
                                     # claude process; others get SIGTERM, terminal kept)
+keep = []                           # tmux session names never timed out (e.g. an always-on seat)
 state_dir = "~/.local/state/claude-sessions"   # activity logs written by
                                     # scripts/claude-activity-hook.sh (install it!)
 

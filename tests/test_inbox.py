@@ -687,6 +687,19 @@ class WorkerTests(Base):
         self.assertNotIn(busy, [c.args[0] for c in kill.call_args_list])
         self.assertEqual(self.killed, [])               # its terminal stays
 
+    def test_kept_tmux_sessions_are_never_timed_out(self):
+        from unittest import mock
+        self.cfg["claude_sessions"]["reap_scope"] = "all"
+        self.cfg["claude_sessions"]["keep"] = ["personal"]
+        now = time.time()
+        kept = self.claude(tmux="personal", source="", sid="cs-keep", at=now)
+        other = self.claude(tmux="other", source="", sid="cs-other", at=now)
+        with mock.patch.object(os, "kill") as kill:
+            self.brain.reap_idle(now=now + 10 * self.IDLE)
+        pids = [c.args[0] for c in kill.call_args_list]
+        self.assertIn(other, pids)
+        self.assertNotIn(kept, pids)
+
     def test_a_reused_pid_is_not_the_old_session(self):
         now = time.time()
         pid = self.claude(tmux="mcp-x", source="mcp", start="200")
