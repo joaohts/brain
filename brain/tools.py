@@ -454,6 +454,32 @@ def t_claude_kill(env, args, cfg, db):
     return kill_session(cfg, sid)
 
 
+# Role seats: `seat` (~/pi-ops/seat) opens a vault role (agents/<role>/CLAUDE.md)
+# as a Claude session in tmux "<role>", which runs its start steps and says hi
+# to the owner. Owner only (ring 2): it starts sessions in auto permission mode.
+SEAT_BIN = os.environ.get("BRAIN_SEAT_BIN") or os.path.expanduser("~/pi-ops/seat")
+
+
+def t_seat(env, args, cfg, db):
+    action = str(args.get("action", "")).strip()
+    role = str(args.get("role", "")).strip()
+    if action not in ("open", "close", "list"):
+        return "seat: action must be open, close or list"
+    if action != "list" and not role:
+        return f"seat {action}: role is required"
+    if not os.access(SEAT_BIN, os.X_OK):
+        return f"seat: {SEAT_BIN} is missing or not executable"
+    cmd = [SEAT_BIN, action] + ([role] if action != "list" else [])
+    if action == "open":
+        cmd += ["--by", "Joana"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return f"seat {action} {role}: timed out after 90s"
+    out = (r.stdout + r.stderr).strip()
+    return (out or "(no output)") + ("" if r.returncode == 0 else f" [exit {r.returncode}]")
+
+
 def t_tool_log(env, args, cfg, db):
     import json as _json
     tid = str(args.get("turn_id", "")).strip()
@@ -989,6 +1015,19 @@ TOOLS = [
          description="Kills a managed Claude Code session by id.",
          parameters={"type": "object", "properties": {
              "session_id": {"type": "string"}}, "required": ["session_id"]}),
+    dict(name="seat", ring=2, fn=t_seat, requires="claude_sessions",
+         description="Opens, closes or lists role seats on this host. A role "
+                      "is a folder agents/<role>/ in the vault with its own "
+                      "CLAUDE.md (e.g. app-dev, wiki). open starts that role's "
+                      "Claude session, which runs its start steps and sends "
+                      "{owner} a hi on the phone; close ends it; list shows "
+                      "open seats. 'personal' is kept alive by a service and "
+                      "cannot be closed. Use this, not claude_spawn, when "
+                      "{owner} asks to open or close a role or seat.",
+         parameters={"type": "object", "properties": {
+             "action": {"type": "string", "enum": ["open", "close", "list"]},
+             "role": {"type": "string", "description": "role folder name; not needed for list"}},
+             "required": ["action"]}),
     dict(name="whatsapp_pair", ring=2, fn=t_whatsapp_pair, requires="whatsapp",
          description="Re-pairs the WhatsApp link when it is logged out or "
                       "broken: moves the old session aside, then sends each "

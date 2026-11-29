@@ -147,5 +147,36 @@ class CostTests(unittest.TestCase):
         self.assertEqual(step["reasoning_effort"], "medium")
 
 
+
+class SeatToolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = pathlib.Path(self.tmp.name, "args")
+        script = pathlib.Path(self.tmp.name, "seat")
+        script.write_text(f'#!/bin/sh\necho "$@" > {self.log}\necho "opened: $2"\n')
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        old = tools.SEAT_BIN
+        tools.SEAT_BIN = str(script)
+        self.addCleanup(setattr, tools, "SEAT_BIN", old)
+
+    def test_open_passes_role_and_joana_as_opener(self):
+        out = tools.t_seat({}, {"action": "open", "role": "app-dev"}, {}, FakeDB())
+        self.assertEqual(out, "opened: app-dev")
+        self.assertEqual(self.log.read_text().strip(), "open app-dev --by Joana")
+
+    def test_list_takes_no_role_and_bad_input_is_refused(self):
+        tools.t_seat({}, {"action": "list", "role": "x"}, {}, FakeDB())
+        self.assertEqual(self.log.read_text().strip(), "list")
+        self.assertIn("required", tools.t_seat({}, {"action": "close"}, {}, FakeDB()))
+        self.assertIn("must be", tools.t_seat({}, {"action": "rm", "role": "x"}, {}, FakeDB()))
+
+    def test_seat_is_owner_only(self):
+        seat = next(t for t in tools.TOOLS if t["name"] == "seat")
+        for tier in ("unknown", "family", "agent"):
+            self.assertFalse(tools.allowed(seat, tier), tier)
+        self.assertTrue(tools.allowed(seat, "owner"))
+
+
 if __name__ == "__main__":
     unittest.main()
