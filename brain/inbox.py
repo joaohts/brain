@@ -996,6 +996,8 @@ class Brain:
         from . import tools
         if s.tmux and s.tmux in self.cfg.get("claude_sessions", {}).get("keep", ()):
             return None
+        if s.tmux and tools.seat_role(s.tmux):
+            return None   # a vault role seat (~/pi-ops/seat): closed by seat close
         if s.tmux and s.tmux.startswith(tools.own_prefix(self.cfg)):
             return "spawned"
         if scope == "brain":
@@ -1004,6 +1006,61 @@ class Brain:
         if source:
             return f"managed by {source}"
         return "claude session" if scope == "all" else None
+
+    def archive_seconds(self) -> float:
+        return 60 * float(self.cfg.get("claude_sessions", {})
+                          .get("archive_minutes", 0) or 0)
+
+    def _farewell_dir(self) -> str:
+        from . import activity
+        d = os.path.join(activity.state_dir(self.cfg), "farewell")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _farewells(self) -> dict:
+        out, d = {}, self._farewell_dir()
+        for name in os.listdir(d):
+            try:
+                with open(os.path.join(d, name)) as f:
+                    out[name] = json.load(f)
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def _drop_farewell(self, key: str):
+        try:
+            os.remove(os.path.join(self._farewell_dir(), key))
+        except OSError:
+            pass
+
+    def _farewell(self, s, key: str, why: str, now: float, pending: int):
+        """Before ending an inactive session: ask it to archive itself, tell
+        João, and give it archive_minutes."""
+        from . import tools
+        mins = round(self.archive_seconds() / 60)
+        hours = round((now - s.last) / 3600, 1)
+        name = s.tmux or f"pid {s.pid}"
+        unsent = None
+        if s.tmux:
+            unsent = tools.tmux_say(s.tmux, (
+                f"[Joana's session reaper] This session has had no activity for "
+                f"{hours} h and will be ended in {mins} min. Archive it now: run "
+                f"the archive-session skill. Then stop; no reply is needed."))
+        with open(os.path.join(self._farewell_dir(), key), "w") as f:
+            json.dump({"at": now, "pending": pending, "session": name}, f)
+        self.db.step("", "worker_farewell", channel="", session=s.tmux or "",
+                     pid=s.pid, reason=why, asked=unsent is not None,
+                     unsent=unsent or "")
+        ends = time.strftime("%H:%M", time.localtime(now + self.archive_seconds()))
+        body = (f"{name} ({why}) has been inactive {hours} h. "
+                + ("Asked it to archive itself" if unsent is not None
+                   else "Could not reach it to ask for an archive")
+                + f"; it ends at {ends}."
+                + (f' Its input box held unsent text: "{unsent}".' if unsent else ""))
+        _spawn([os.path.expanduser("~/.local/bin/notify-joao"),
+                "--title", f"Ending {name} in {mins} min", "--body", body,
+                "--reason", "Joana's idle-session reaper",
+                "--from", "joana"])
 
     def reap_idle(self, now: float | None = None):
         """End every Claude session in scope ([claude_sessions] reap_scope:
@@ -1025,17 +1082,48 @@ class Brain:
         for sid in self.store.live_workers():
             if sid in by_tmux:
                 self.store.touch_worker(sid, by_tmux[sid].last)
+        grace = self.archive_seconds()
+        farewells = self._farewells()
+        for key in set(farewells) - {f"{s.pid}-{s.start}" for s in found}:
+            self._drop_farewell(key)   # gone on its own
         for s in found:
             why = self.in_scope(s, scope)
-            if not why or s.last > cutoff or s.busy(now):
+            key = f"{s.pid}-{s.start}"
+            told = farewells.get(key)
+            if not why:
+                if told:
+                    self._drop_farewell(key)
                 continue
             w = self.store.worker(s.tmux) if s.tmux else None
             live_worker = w and w["state"] not in ("reaped", "failed")
+            if told:
+                # Asked to archive: its own archiving is activity, so only a
+                # new task (a follow-up from us) cancels; else it ends after
+                # the grace period (twice that while a tool still runs).
+                if live_worker and (w["pending"] or 0) > told.get("pending", 0):
+                    self._drop_farewell(key)
+                    continue
+                left = now - told["at"]
+                if left < grace or (s.busy(now) and left < 2 * grace):
+                    continue
+                if activity.proc_start(s.pid, self.proc_root) != s.start:
+                    self._drop_farewell(key)
+                    continue
+                self._drop_farewell(key)
+                if live_worker and not self.store.claim_reap(s.tmux):
+                    continue
+                self._end(s, f"{why}, {round(left / 60)} min after the archive request", now)
+                continue
+            if s.last > cutoff or s.busy(now):
+                continue
             if live_worker and w["last_active"] and w["last_active"] > cutoff:
                 continue   # a follow-up or report the hooks haven't seen yet
             if not activity.still_idle(s, self.cfg, cutoff, now,
                                        proc=self.proc_root,
                                        claude_home=self.claude_home):
+                continue
+            if grace > 0:
+                self._farewell(s, key, why, now, (w["pending"] or 0) if live_worker else 0)
                 continue
             if live_worker and not self.store.claim_reap(s.tmux, cutoff):
                 continue

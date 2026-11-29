@@ -247,6 +247,53 @@ def tmux_sessions() -> set[str] | None:
     return set(r.stdout.split())
 
 
+def seat_role(name: str) -> str | None:
+    """The SEAT_ROLE that ~/pi-ops/seat stamps on a role session, or None."""
+    try:
+        r = subprocess.run(["tmux", "show-environment", "-t", f"={name}",
+                            "SEAT_ROLE"], capture_output=True, text=True,
+                           timeout=10)
+    except Exception:
+        return None
+    key, _, val = r.stdout.strip().partition("=")
+    return val if r.returncode == 0 and key == "SEAT_ROLE" and val else None
+
+
+PLACEHOLDER = 'Try "'   # Claude's hint in an empty input box
+
+
+def tmux_say(name: str, text: str) -> str | None:
+    """Type `text` into the Claude session in tmux `name` and submit it.
+    Unsent text already in its input box is cleared first and returned
+    (None: the message could not be typed)."""
+    target = f"={name}:"
+    try:
+        pane = subprocess.run(["tmux", "capture-pane", "-p", "-t", target],
+                              capture_output=True, text=True, timeout=10)
+        if pane.returncode != 0:
+            return None
+        unsent = ""
+        for line in pane.stdout.splitlines():
+            if line.startswith("❯"):
+                unsent = line[1:].strip()
+        if unsent.startswith(PLACEHOLDER):
+            unsent = ""
+        run = lambda *keys: subprocess.run(["tmux", "send-keys", "-t", target,
+                                            *keys], timeout=10, check=True)
+        if unsent:
+            run("C-u")
+        if unsent:
+            text += (" Your input box held this unsent text, which was cleared "
+                     f"to type this message: \"{unsent}\". Do not act on it; "
+                     "record it in the archive as an unsent request.")
+        run("-l", text)
+        time.sleep(0.5)
+        run("Enter")
+        return unsent
+    except Exception:
+        return None
+
+
 def own_prefix(cfg) -> str:
     return f"{cfg['claude_sessions'].get('source') or 'brain'}-"
 

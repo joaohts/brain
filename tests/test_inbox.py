@@ -70,7 +70,11 @@ class Base(unittest.TestCase):
                                  lease_seconds=60)
         self.killed = []
         self._saved = (tools.kill_session, tools.managed_source,
-                       tools.tmux_sessions)
+                       tools.tmux_sessions, tools.seat_role, tools.tmux_say)
+        cfg["claude_sessions"]["archive_minutes"] = 0   # tests below opt in
+        self.seats, self.said = {}, []
+        tools.seat_role = lambda name: self.seats.get(name)
+        tools.tmux_say = lambda name, text: self.said.append((name, text)) or ""
         tools.kill_session = self.fake_kill
         # the host, faked: claude processes under proc/, tmux sessions and
         # their CLAUDE_SESSION_SOURCE stamps, hook logs under state/
@@ -90,7 +94,7 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         (tools.kill_session, tools.managed_source,
-         tools.tmux_sessions) = self._saved
+         tools.tmux_sessions, tools.seat_role, tools.tmux_say) = self._saved
         from brain import activity
         activity.tmux_of = self._tmux_of
         self.tmp.cleanup()
@@ -747,6 +751,60 @@ class WorkerTests(Base):
         self.brain.reap_idle(now=w["created_at"] + self.IDLE + 1)
         self.wait_reaped()
         self.assertEqual(self.killed, ["w1"])
+
+    # -- archive request before the timeout ------------------------------
+
+    def test_inactive_worker_is_asked_to_archive_then_ended_after_grace(self):
+        from unittest import mock
+        self.cfg["claude_sessions"]["archive_minutes"] = 10
+        w = self.worker()
+        t0 = w["created_at"] + self.IDLE + 1
+        with mock.patch.object(inbox, "_spawn") as spawn:
+            self.assertNotReaped(t0)
+            self.assertEqual([n for n, _ in self.said], ["w1"])
+            self.assertIn("archive-session", self.said[0][1])
+            spawn.assert_called_once()
+            self.assertIn("notify-joao", spawn.call_args.args[0][0])
+            self.assertEqual(len(self.steps("worker_farewell")), 1)
+            self.assertNotReaped(t0 + 9 * 60)
+            self.assertEqual(len(self.said), 1)          # asked once
+            self.brain.reap_idle(now=t0 + 10 * 60 + 1)
+            self.wait_reaped()
+        self.assertEqual(self.killed, ["w1"])
+        self.assertEqual(self.brain.store.worker("w1")["state"], "reaped")
+
+    def test_archiving_activity_does_not_postpone_the_end(self):
+        self.cfg["claude_sessions"]["archive_minutes"] = 10
+        from unittest import mock
+        now = time.time()
+        self.claude(tmux="mcp-a", source="mcp", sid="cs-a", at=now)
+        with mock.patch.object(inbox, "_spawn"):
+            self.assertNotReaped(now + self.IDLE + 1)
+            self.hook("cs-a", "PostToolUse", now + self.IDLE + 120, "arch")
+            self.brain.reap_idle(now=now + self.IDLE + 10 * 60 + 2)
+            self.wait_reaped()
+        self.assertEqual(self.killed, ["mcp-a"])
+
+    def test_a_follow_up_after_the_archive_request_cancels_the_end(self):
+        from unittest import mock
+        self.cfg["claude_sessions"]["archive_minutes"] = 10
+        w = self.worker()
+        t0 = w["created_at"] + self.IDLE + 1
+        with mock.patch.object(inbox, "_spawn"):
+            self.assertNotReaped(t0)
+            self.brain.store.take_followup(w["recipient"])
+            self.assertNotReaped(t0 + 11 * 60)
+        self.assertEqual(self.brain.store.worker("w1")["state"], "running")
+
+    def test_seat_sessions_are_never_timed_out(self):
+        from unittest import mock
+        self.cfg["claude_sessions"]["reap_scope"] = "all"
+        now = time.time()
+        seat = self.claude(tmux="app-dev", source="", sid="cs-seat", at=now)
+        self.seats["app-dev"] = "app-dev"
+        with mock.patch.object(os, "kill") as kill:
+            self.brain.reap_idle(now=now + 10 * self.IDLE)
+        self.assertNotIn(seat, [c.args[0] for c in kill.call_args_list])
 
     def test_brain_scope_only_times_out_our_own(self):
         self.cfg["claude_sessions"]["reap_scope"] = "brain"

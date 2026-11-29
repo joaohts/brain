@@ -83,6 +83,7 @@ INTEGRATIONS = {
         "idle_minutes": 480,    # reap a worker after this long inactive; 0 = reap at [FINAL]
         "reap_scope": "brain",  # whose sessions time out: brain | managed | all
         "keep": [],             # tmux session names never timed out
+        "archive_minutes": 10,  # before a timeout: ask the session to archive itself, end it this long after; 0 = end at once
         "state_dir": "~/.local/state/claude-sessions",  # activity logs (hook)
     },
     "vault": {
