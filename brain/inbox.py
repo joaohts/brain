@@ -996,8 +996,6 @@ class Brain:
         from . import tools
         if s.tmux and s.tmux in self.cfg.get("claude_sessions", {}).get("keep", ()):
             return None
-        if s.tmux and tools.seat_role(s.tmux):
-            return None   # a vault role seat (~/pi-ops/seat): closed by seat close
         if s.tmux and s.tmux.startswith(tools.own_prefix(self.cfg)):
             return "spawned"
         if scope == "brain":

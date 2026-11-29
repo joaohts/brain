@@ -247,18 +247,6 @@ def tmux_sessions() -> set[str] | None:
     return set(r.stdout.split())
 
 
-def seat_role(name: str) -> str | None:
-    """The SEAT_ROLE that ~/pi-ops/seat stamps on a role session, or None."""
-    try:
-        r = subprocess.run(["tmux", "show-environment", "-t", f"={name}",
-                            "SEAT_ROLE"], capture_output=True, text=True,
-                           timeout=10)
-    except Exception:
-        return None
-    key, _, val = r.stdout.strip().partition("=")
-    return val if r.returncode == 0 and key == "SEAT_ROLE" and val else None
-
-
 PLACEHOLDER = 'Try "'   # Claude's hint in an empty input box
 
 
