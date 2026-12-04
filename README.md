@@ -254,6 +254,14 @@ runs and none of its tools are offered to the model.
   Use the QR flow. Baileys' phone-number *pairing-code* flow returned 400 for
   us, and retrying it got the number soft-blocked (428), so this repo doesn't
   automate it.
+- **Claude Code logged out**: when Claude Code on the host loses its login,
+  every worker and seat is down and the brain is what is left. The owner asks
+  the brain to log Claude in; `claude_login` (owner only) starts
+  `claude auth login` in tmux session `claude-login`, returns the link for the
+  owner to approve in any browser, and types the code the owner sends back
+  into that same login (it waits 15 minutes). The code passes through the
+  conversation and the tool log; it is single-use and only fits that login.
+  `BRAIN_CLAUDE_LOGIN_CMD` / `BRAIN_CLAUDE_STATUS_CMD` override the commands.
 - **Re-pairing through the brain**: on a logout (401) the sidecar stays up and
   asks the brain to tell the owner on `owner_channel` ("WhatsApp logged out —
   ask me to pair"). `owner_channel` is `cli` (default) or a
