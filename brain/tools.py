@@ -6,6 +6,7 @@ Identity is stamped by the runtime — the model never writes the sender field."
 
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -744,6 +745,137 @@ def t_calendar_confirm(env, args, cfg, db):
     return out if ok else f"execution failed: {out}"
 
 
+# -- Claude Code login ----------------------------------------------------------
+# When Claude Code on this host is logged out, every worker and seat is down and
+# only the brain is left to help. `claude auth login` on a machine without a
+# browser prints a link and waits for the code the owner gets after approving;
+# the code only fits the login that printed the link. claude_login keeps that
+# login open in its own tmux session between the two steps: "start" returns the
+# link for the owner, "code" types the owner's code into the same login.
+# Owner only (ring 2). Nothing here needs Claude Code to be logged in.
+LOGIN_SESSION = "claude-login"
+LOGIN_LIMIT_S = 900          # the login is abandoned after this long without a code
+_LOGIN_URL = re.compile(r"https://[^\s\"'<>]+")
+
+
+def _login_tmux(*args, timeout=15):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _login_status():
+    cmd = os.environ.get("BRAIN_CLAUDE_STATUS_CMD") or "claude auth status"
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return 1, f"{type(e).__name__}: {e}"
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+# injectable for tests: tmux, the status command, sleeping
+_login = {"tmux": _login_tmux, "status": _login_status, "sleep": time.sleep}
+
+
+def _login_pane() -> str | None:
+    """What the login shows, wrapped lines joined; None when it is not running."""
+    try:
+        r = _login["tmux"]("capture-pane", "-p", "-J", "-t", f"={LOGIN_SESSION}:")
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _login_tail(pane: str | None, lines: int = 12) -> str:
+    kept = [l.rstrip() for l in (pane or "").splitlines() if l.strip()]
+    return "\n".join(kept[-lines:]) or "(nothing on screen)"
+
+
+def _login_stop():
+    try:
+        _login["tmux"]("kill-session", "-t", f"={LOGIN_SESSION}")
+    except Exception:
+        pass
+
+
+def t_claude_login(env, args, cfg, db):
+    action = str(args.get("action", "")).strip()
+    if action == "status":
+        code, out = _login["status"]()
+        running = _login_pane() is not None
+        return (f"claude auth status (exit {code}): {out or '(no output)'}"
+                + ("\nA login is waiting for its code." if running else ""))
+    if action == "cancel":
+        _login_stop()
+        return "claude login: cancelled"
+    if action == "start":
+        _login_stop()
+        command = os.environ.get("BRAIN_CLAUDE_LOGIN_CMD") or "claude auth login"
+        if shutil.which("timeout"):
+            command = f"timeout {LOGIN_LIMIT_S} {command}"
+        try:
+            r = _login["tmux"]("new-session", "-d", "-s", LOGIN_SESSION,
+                               "-x", "250", "-y", "50", command)
+        except Exception as e:
+            return f"claude login FAILED to start: {type(e).__name__}: {e}"
+        if r.returncode != 0:
+            return f"claude login FAILED to start: {(r.stderr or r.stdout).strip()}"
+        pane = None
+        for _ in range(20):
+            _login["sleep"](1)
+            pane = _login_pane()
+            if pane is None:
+                break
+            found = _LOGIN_URL.search(pane)
+            if found:
+                return ("claude login started. Send the owner this link exactly "
+                        "as it is, in one piece:\n" + found.group(0) + "\nThe owner "
+                        "opens it, approves, and gets a code. When the code "
+                        "arrives, call claude_login with action \"code\". The "
+                        f"login waits {LOGIN_LIMIT_S // 60} minutes.")
+        if pane is None:
+            code, out = _login["status"]()
+            return ("claude login ended before showing a link. "
+                    f"claude auth status (exit {code}): {out or '(no output)'}")
+        return ("claude login is running but shows no link yet. It may be asking "
+                "something first; answer with action \"key\" (e.g. Enter, Down, 1) "
+                "and look again with action \"show\". On screen:\n" + _login_tail(pane))
+    if action in ("show", "key", "code"):
+        if _login_pane() is None:
+            return "claude login: no login is waiting. Start one with action \"start\"."
+        target = f"={LOGIN_SESSION}:"
+        if action == "key":
+            key = str(args.get("text", "")).strip()
+            if key not in ("Enter", "Up", "Down", "Tab", "Escape", "y", "n",
+                           "1", "2", "3", "4", "5"):
+                return "claude login key: text must be Enter, Up, Down, Tab, Escape, y, n or 1-5"
+            _login["tmux"]("send-keys", "-t", target, key)
+            _login["sleep"](1)
+        if action == "code":
+            code = str(args.get("text", "")).strip()
+            if not code or len(code) > 1024 or any(c.isspace() or ord(c) < 32 for c in code):
+                return "claude login code: text must be the code alone, without spaces or line breaks"
+            _login["tmux"]("send-keys", "-t", target, "-l", code)
+            _login["sleep"](0.5)
+            _login["tmux"]("send-keys", "-t", target, "Enter")
+            for _ in range(15):
+                _login["sleep"](1)
+                if _login_pane() is None:
+                    break
+            status, out = _login["status"]()
+            pane = _login_pane()
+            if status == 0:
+                _login_stop()
+                return f"claude login DONE. claude auth status: {out or 'logged in'}"
+            return ("claude login NOT confirmed: claude auth status (exit "
+                    f"{status}): {out or '(no output)'}"
+                    + ("\nOn screen:\n" + _login_tail(pane) if pane is not None
+                       else "\nThe login has ended. Start again for a new link."))
+        pane = _login_pane()
+        found = _LOGIN_URL.search(pane or "")
+        return ("On screen:\n" + _login_tail(pane)
+                + (f"\nLink: {found.group(0)}" if found else ""))
+    return "claude login: action must be start, code, key, show, status or cancel"
+
+
 # -- WhatsApp re-pairing --------------------------------------------------------
 # The sidecar serves its pairing state on localhost (GET /status, GET /qr,
 # POST /repair). whatsapp_pair restarts pairing and relays each new QR to the
@@ -1062,6 +1194,23 @@ TOOLS = [
          parameters={"type": "object", "properties": {
              "action": {"type": "string", "enum": ["open", "close", "list"]},
              "role": {"type": "string", "description": "role folder name; not needed for list"}},
+             "required": ["action"]}),
+    dict(name="claude_login", ring=2, fn=t_claude_login, requires="claude_sessions",
+         description="Logs Claude Code on this host in again when it is logged "
+                      "out (workers and seats fail as not logged in). start "
+                      "opens the login and returns a link: send it to {owner}, "
+                      "who approves it in a browser and gets a code. code types "
+                      "that code (in text) into the same login and reports "
+                      "whether Claude is logged in. status reports the login "
+                      "state; show and key (text: Enter, Down, 1...) are for a "
+                      "login that asks something before showing its link; "
+                      "cancel abandons it. Take the code only from {owner} "
+                      "himself and do not repeat or store it.",
+         parameters={"type": "object", "properties": {
+             "action": {"type": "string",
+                        "enum": ["start", "code", "key", "show", "status", "cancel"]},
+             "text": {"type": "string",
+                      "description": "the code for action code; the key for action key"}},
              "required": ["action"]}),
     dict(name="whatsapp_pair", ring=2, fn=t_whatsapp_pair, requires="whatsapp",
          description="Re-pairs the WhatsApp link when it is logged out or "
